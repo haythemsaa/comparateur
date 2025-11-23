@@ -1,0 +1,176 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: comparateur_postgres
+    environment:
+      POSTGRES_USER: comparateur
+      POSTGRES_PASSWORD: password_secure_change_me
+      POSTGRES_DB: comparateur_prix
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U comparateur"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - comparateur-network
+
+  # Redis Cache & Message Broker
+  redis:
+    image: redis:7-alpine
+    container_name: comparateur_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - comparateur-network
+
+  # Python Scraping Service
+  scraper:
+    build:
+      context: ./backend-scraper
+      dockerfile: Dockerfile
+    container_name: comparateur_scraper
+    environment:
+      DATABASE_URL: postgresql://comparateur:password_secure_change_me@postgres:5432/comparateur_prix
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+      DEBUG: "False"
+      LOG_LEVEL: INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./backend-scraper:/app
+      - scraper_logs:/app/logs
+    command: celery -A scheduler.celery_app worker --loglevel=info --concurrency=2
+    networks:
+      - comparateur-network
+    restart: unless-stopped
+
+  # Celery Beat (Scheduler)
+  celery-beat:
+    build:
+      context: ./backend-scraper
+      dockerfile: Dockerfile
+    container_name: comparateur_celery_beat
+    environment:
+      DATABASE_URL: postgresql://comparateur:password_secure_change_me@postgres:5432/comparateur_prix
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      - postgres
+      - redis
+    volumes:
+      - ./backend-scraper:/app
+    command: celery -A scheduler.celery_app beat --loglevel=info
+    networks:
+      - comparateur-network
+    restart: unless-stopped
+
+  # FastAPI (Scraper API)
+  scraper-api:
+    build:
+      context: ./backend-scraper
+      dockerfile: Dockerfile
+    container_name: comparateur_scraper_api
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://comparateur:password_secure_change_me@postgres:5432/comparateur_prix
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      - postgres
+      - redis
+    volumes:
+      - ./backend-scraper:/app
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+    networks:
+      - comparateur-network
+    restart: unless-stopped
+
+  # Flower (Celery Monitoring)
+  flower:
+    build:
+      context: ./backend-scraper
+      dockerfile: Dockerfile
+    container_name: comparateur_flower
+    ports:
+      - "5555:5555"
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      - redis
+      - scraper
+    command: celery -A scheduler.celery_app flower --port=5555
+    networks:
+      - comparateur-network
+    restart: unless-stopped
+
+  # Next.js Frontend (Development)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    container_name: comparateur_frontend
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://comparateur:password_secure_change_me@postgres:5432/comparateur_prix
+      NEXT_PUBLIC_API_URL: http://scraper-api:8000
+    depends_on:
+      - postgres
+      - scraper-api
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+    networks:
+      - comparateur-network
+    restart: unless-stopped
+
+  # pgAdmin (Database Management - Optionnel)
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: comparateur_pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@comparateur.tn
+      PGADMIN_DEFAULT_PASSWORD: admin
+    ports:
+      - "5050:80"
+    depends_on:
+      - postgres
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks:
+      - comparateur-network
+    profiles:
+      - tools
+
+networks:
+  comparateur-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  scraper_logs:
+  pgadmin_data:
